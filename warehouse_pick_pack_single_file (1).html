@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Warehouse Pick & Pack Assistant</title>
+  <!-- Tailwind (CDN) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-gradient-to-b from-white to-slate-50">
+  <div id="root"></div>
+
+  <!-- React & ReactDOM (UMD) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <!-- Babel Standalone so we can write JSX inline -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <!-- Libraries -->
+  <script src="https://unpkg.com/papaparse@5.4.1/papaparse.min.js"></script>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.0/package/dist/xlsx.full.min.js"></script>
+
+  <script type="text/babel">
+    const { useEffect, useMemo, useRef, useState } = React;
+
+    // Helpers
+    const EXPECTED_FIELDS = ['sku','productName','quantity','customerName','sequence'];
+    const normalizeHeader = (h='') => h.toString().trim().toLowerCase().replace(/[^a-z0-9]+/g,'');
+    const guessMapping = (headers) => {
+      const map = {};
+      const norms = headers.map(normalizeHeader);
+      const candidates = {
+        sku:['sku','itemcode','productcode','code'],
+        productName:['productname','name','product','itemname','description'],
+        quantity:['qty','quantity','units','amount','count','pieces'],
+        customerName:['customer','customername','client','recipient','shipto'],
+        sequence:['sequence','seq','order','step','line','index'],
+      };
+      for (const key of Object.keys(candidates)) {
+        const opts = candidates[key];
+        let idx = norms.findIndex(h=>opts.includes(h));
+        if (idx === -1) idx = norms.findIndex(h=>opts.some(o=>h.includes(o)));
+        if (idx !== -1) map[key] = headers[idx];
+      }
+      return map;
+    };
+    const coerceRow = (row, mapping) => {
+      const out = {};
+      out.sku = (row[mapping.sku] ?? '').toString();
+      out.productName = (row[mapping.productName] ?? '').toString();
+      const q = row[mapping.quantity];
+      out.quantity = Number(typeof q==='string' ? q.replace(/[^0-9.-]/g,'') : q) || 0;
+      out.customerName = (row[mapping.customerName] ?? '').toString();
+      const seq = row[mapping.sequence];
+      out.sequence = Number(typeof seq==='string' ? seq.replace(/[^0-9.-]/g,'') : seq) || 0;
+      out.status = (row.status || row.Status || '').toString().trim() || 'In Progress';
+      return out;
+    };
+    const sortItems = (items) => {
+      const withSeq = items.some(i=>i.sequence && !Number.isNaN(i.sequence));
+      if (!withSeq) return items;
+      return [...items].sort((a,b)=>(a.sequence??0)-(b.sequence??0));
+    };
+
+    // Speech
+    function useSpeech(){
+      const [speaking,setSpeaking] = useState(false);
+      const [rate,setRate] = useState(1.15);
+      const synthRef = useRef(window.speechSynthesis);
+      const speak = (text) => {
+        if (!('speechSynthesis' in window)) return;
+        const u = new SpeechSynthesisUtterance(text);
+        u.rate = rate;
+        u.onstart = () => setSpeaking(true);
+        u.onend = () => setSpeaking(false);
+        try { synthRef.current.cancel(); } catch {}
+        synthRef.current.speak(u);
+      };
+      const stop = () => { try { synthRef.current.cancel(); setSpeaking(false); } catch {} };
+      return { speak, stop, speaking, rate, setRate };
+    }
+
+    function useSpeechCommands({ onNext, onBack, onRepeat }){
+      const [listening,setListening] = useState(false);
+      const recRef = useRef(null);
+      useEffect(()=>{
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SR) return;
+        const rec = new SR();
+        recRef.current = rec;
+        rec.lang = 'en-AU';
+        rec.continuous = true;
+        rec.interimResults = false;
+        rec.onresult = (e) => {
+          const last = e.results[e.results.length-1];
+          if (!last || !last[0]) return;
+          const phrase = last[0].transcript.trim().toLowerCase();
+          if (phrase.includes('next')) onNext?.();
+          else if (phrase.includes('back') || phrase.includes('previous')) onBack?.();
+          else if (phrase.includes('repeat') || phrase.includes('again')) onRepeat?.();
+        };
+        rec.onend = () => { if (listening) { try { rec.start(); } catch {} } };
+        return () => { try { rec.stop(); } catch {}; recRef.current = null; };
+      }, []);
+      const start = () => { const r = recRef.current; if (!r) return; try { r.start(); setListening(true); } catch {} };
+      const stop = () => { const r = recRef.current; if (!r) return; try { r.stop(); setListening(false); } catch {} };
+      return { listening, start, stop };
+    }
+
+    function Importer({ onData }){
+      const [fileName, setFileName] = useState('');
+      const inputRef = useRef(null);
+      const handleFile = async (file) => {
+        if (!file) return;
+        setFileName(file.name);
+        const ext = file.name.toLowerCase().split('.').pop();
+        if (ext === 'csv'){
+          Papa.parse(file, {
+            header: true, skipEmptyLines: true,
+            complete: (res) => {
+              const headers = res.meta.fields || [];
+              const mapping = guessMapping(headers);
+              const items = res.data.map(row => coerceRow(row, mapping));
+              const sorted = sortItems(items).map(x=>({ ...x, status: x.status || 'In Progress' }));
+              onData(sorted);
+              localStorage.setItem('warehouse_list', JSON.stringify(sorted));
+            }
+          });
+        } else if (ext === 'xlsx' || ext === 'xls') {
+          const buf = await file.arrayBuffer();
+          const wb = XLSX.read(buf);
+          const sheet = wb.Sheets[wb.SheetNames[0]];
+          const json = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+          const headers = Object.keys(json[0] || {});
+          const mapping = guessMapping(headers);
+          const items = json.map(row => coerceRow(row, mapping));
+          const sorted = sortItems(items).map(x=>({ ...x, status: x.status || 'In Progress' }));
+          onData(sorted);
+          localStorage.setItem('warehouse_list', JSON.stringify(sorted));
+        } else {
+          alert('Unsupported file type. Please upload a .csv or .xlsx file.');
+        }
+      };
+      return (
+        <div className="flex items-center gap-3">
+          <input
+            type="file" accept=".csv,.xlsx,.xls"
+            ref={inputRef}
+            onChange={(e)=>handleFile(e.target.files?.[0])}
+            className="border rounded-xl px-3 py-2 max-w-sm"
+          />
+          <button
+            className="inline-flex items-center gap-2 px-3 py-2 rounded-2xl text-sm border bg-gray-100 hover:bg-gray-200"
+            onClick={()=>inputRef.current?.click()}
+          >
+            ⬆️ Import CSV/XLSX
+          </button>
+          {fileName && <span className="text-sm text-gray-500">Loaded: {fileName}</span>}
+        </div>
+      );
+    }
+
+    function App(){
+      const [items,setItems] = useState([]);
+      const [index,setIndex] = useState(0);
+      const current = items[index] || null;
+
+      const { speak, stop, speaking, rate, setRate } = useSpeech();
+      const sayCurrent = () => { if (!current) return; speak(`${current.productName || 'Unnamed product'}. Load ${current.quantity} units.`); };
+      const next = () => {
+        stop();
+        setItems(prev => {
+          if (!prev[index]) return prev;
+          const copy = [...prev];
+          copy[index] = { ...copy[index], status: 'Completed' };
+          localStorage.setItem('warehouse_list', JSON.stringify(copy));
+          return copy;
+        });
+        setIndex(i => (i+1 < items.length ? i+1 : i));
+        setTimeout(sayCurrent, 50);
+      };
+      const back = () => { stop(); setIndex(i => (i-1 >= 0 ? i-1 : i)); setTimeout(sayCurrent, 50); };
+      const repeat = () => { stop(); setTimeout(sayCurrent, 50); };
+
+      const { listening, start, stop: stopListening } = useSpeechCommands({ onNext: next, onBack: back, onRepeat: repeat });
+
+      useEffect(()=>{
+        try {
+          const cached = localStorage.getItem('warehouse_list');
+          if (cached){
+            const parsed = JSON.parse(cached);
+            if (Array.isArray(parsed) && parsed.length) setItems(sortItems(parsed).map(x=>({ ...x, status: x.status || 'In Progress' })));
+          }
+        } catch {}
+      }, []);
+
+      useEffect(()=>{ if (current){ const t=setTimeout(()=>sayCurrent(),150); return ()=>clearTimeout(t); } }, [index]);
+
+      useEffect(()=>{
+        const onKey = (e) => {
+          if (e.key === 'ArrowRight') next();
+          else if (e.key === 'ArrowLeft') back();
+          else if ((e.key || '').toLowerCase() === 'r') repeat();
+          else if (e.code === 'Space') { e.preventDefault(); if (speaking) stop(); else sayCurrent(); }
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [speaking, items, index]);
+
+      const rows = useMemo(()=> items.map((it,i)=>(
+        <tr key={i} onClick={()=>setIndex(i)} className={\`hover:bg-gray-50 \${i===index?'bg-gray-100':''} cursor-pointer\`}>
+          <td className="px-3 py-2 text-sm font-medium">{it.sku}</td>
+          <td className="px-3 py-2 text-sm">{it.productName}</td>
+          <td className="px-3 py-2 text-sm text-right tabular-nums">{it.quantity}</td>
+          <td className="px-3 py-2 text-sm">{it.customerName}</td>
+          <td className="px-3 py-2 text-sm text-right tabular-nums">{it.sequence}</td>
+          <td className="px-3 py-2 text-sm">
+            <span className={\`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium border \${it.status==='Completed' ? 'bg-emerald-50 border-emerald-200' : 'bg-amber-50 border-amber-200'}\`}>
+              {it.status || 'In Progress'}
+            </span>
+          </td>
+        </tr>
+      )), [items, index]);
+
+      const [voiceWarnDismissed, setVoiceWarnDismissed] = useState(false);
+      const needsSecure = !location.origin.startsWith('http');
+      const canRecognize = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+
+      return (
+        <div className="p-6">
+          <div className="mb-5 flex items-center justify-between">
+            <h1 className="text-2xl font-semibold tracking-tight">Warehouse Pick & Pack Assistant</h1>
+            <div className="flex items-center gap-6">
+              <div className="flex items-center gap-2">
+                <span className="text-sm">🔊 Voice speed</span>
+                <input type="range" min="0.8" max="1.6" step="0.05" value={rate} onChange={(e)=>setRate(parseFloat(e.target.value))} className="w-40"/>
+                <span className="text-xs text-gray-500 w-10 tabular-nums text-right">{rate.toFixed(2)}x</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-sm">🎤 Voice commands</span>
+                <button
+                  onClick={()=> (listening ? stopListening() : start())}
+                  className={\`px-3 py-1.5 rounded-full border \${listening? 'bg-black text-white' : 'bg-gray-100 hover:bg-gray-200'}\`}
+                >
+                  {listening ? 'Listening…' : 'Start'}
+                </button>
+              </div>
+              <Importer onData={setItems} />
+            </div>
+          </div>
+
+          { (needsSecure && canRecognize && !voiceWarnDismissed) && (
+            <div className="mb-4 p-3 border rounded-xl bg-yellow-50 text-sm flex items-start justify-between gap-3">
+              <div>For microphone <b>voice commands</b>, most browsers require HTTPS or localhost. Everything else will still work if you just open this file. To enable voice commands, serve this file with a simple local server (e.g., <code>npx serve</code>), or host it on any HTTPS site.</div>
+              <button className="px-2 py-1 border rounded-lg" onClick={()=>setVoiceWarnDismissed(true)}>Dismiss</button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white border rounded-2xl shadow">
+              <div className="p-4 border-b">
+                <h2 className="text-lg font-semibold">Current Instruction</h2>
+              </div>
+              <div className="p-4">
+                {current ? (
+                  <div className="space-y-5">
+                    <div className="space-y-1">
+                      <div className="text-sm text-gray-500">Product Name</div>
+                      <div className="text-3xl font-bold leading-tight">{current.productName}</div>
+                    </div>
+                    <div className="grid grid-cols-3 gap-4">
+                      <div className="p-4 rounded-xl bg-gray-50">
+                        <div className="text-xs text-gray-500">Units to load</div>
+                        <div className="text-3xl font-semibold tabular-nums">{current.quantity}</div>
+                      </div>
+                      <div className="p-4 rounded-xl bg-gray-50">
+                        <div className="text-xs text-gray-500">Customer</div>
+                        <div className="text-xl font-medium">{current.customerName}</div>
+                      </div>
+                      <div className="p-4 rounded-xl bg-gray-50">
+                        <div className="text-xs text-gray-500">Sequence</div>
+                        <div className="text-2xl font-semibold tabular-nums">{current.sequence || '-'}</div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-3">
+                      <button className="inline-flex items-center gap-2 px-3 py-2 rounded-2xl text-sm border bg-gray-100 hover:bg-gray-200" onClick={back} disabled={index===0}>⏮️ Back</button>
+                      <button className="inline-flex items-center gap-2 px-3 py-2 rounded-2xl text-sm border hover:bg-gray-50" onClick={repeat}>🔁 Repeat</button>
+                      <button className="inline-flex items-center gap-2 px-3 py-2 rounded-2xl text-sm border bg-black text-white hover:opacity-90" onClick={next} disabled={index>=items.length-1}>⏭️ Next</button>
+                      <button className="inline-flex items-center gap-2 px-3 py-2 rounded-2xl text-sm" onClick={()=> speaking ? stop() : sayCurrent()}>{speaking ? '⏸ Stop Voice' : '▶️ Play Voice'}</button>
+                    </div>
+
+                    <div className="text-xs text-gray-500 pt-2">
+                      Tips: Say "next", "back", or "repeat". Keyboard: → next, ← back, R repeat, Space play/stop.
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-gray-500 text-sm">
+                    Load a CSV/XLSX to begin. Expected columns (any order, flexible naming): SKU, Product Name, Quantity, Customer Name, Sequence.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="bg-white border rounded-2xl shadow">
+              <div className="p-4 border-b">
+                <h2 className="text-lg font-semibold">Pick List</h2>
+              </div>
+              <div className="p-4">
+                <div className="rounded-xl border overflow-auto">
+                  <table className="w-full text-left">
+                    <thead className="sticky top-0 bg-white">
+                      <tr>
+                        <th className="px-3 py-2 text-xs font-medium text-gray-500">SKU</th>
+                        <th className="px-3 py-2 text-xs font-medium text-gray-500">Product Name</th>
+                        <th className="px-3 py-2 text-xs font-medium text-gray-500 text-right">Quantity</th>
+                        <th className="px-3 py-2 text-xs font-medium text-gray-500">Customer Name</th>
+                        <th className="px-3 py-2 text-xs font-medium text-gray-500 text-right">Sequence</th>
+                        <th className="px-3 py-2 text-xs font-medium text-gray-500">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>{rows}</tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
